@@ -1,0 +1,26 @@
+# Python
+backend/.venv/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Node / 前端构建
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# 运行时数据库与本地数据目录
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+backend/data/
+backend/data-smoke/
+/tmp/
+
+# 编辑器/系统
+.DS_Store
+*.swp

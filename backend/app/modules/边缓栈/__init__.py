@@ -24,6 +24,12 @@ def 摘要(文本: str) -> str:
     return hashlib.sha256(文本.encode("utf-8")).hexdigest()[:16]
 
 
+def _补列(c, 表: str, 列: str, 定义: str) -> None:
+    已有 = {r["name"] for r in c.execute(f"PRAGMA table_info({表})").fetchall()}
+    if 列 not in 已有:
+        c.execute(f"ALTER TABLE {表} ADD COLUMN {列} {定义}")
+
+
 def 初始化(c) -> None:
     c.executescript(
         """
@@ -79,11 +85,45 @@ CREATE TABLE IF NOT EXISTS 补传轨 (
 );
 CREATE TABLE IF NOT EXISTS 云落册 (
   落号 TEXT PRIMARY KEY,
-  帧号 TEXT NOT NULL,
+  帧号 TEXT NOT NULL DEFAULT '',
   环号 TEXT NOT NULL,
-  序 INTEGER NOT NULL,
+  序 INTEGER NOT NULL DEFAULT 0,
   云摘要 TEXT NOT NULL,
-  落时 TEXT NOT NULL
+  落时 TEXT NOT NULL,
+  落类 TEXT NOT NULL DEFAULT '冲补',
+  证号 TEXT,
+  并哈希 TEXT NOT NULL DEFAULT '',
+  对拍态 TEXT NOT NULL DEFAULT '无对拍',
+  差分A TEXT NOT NULL DEFAULT '',
+  差分B TEXT NOT NULL DEFAULT '',
+  合并号 TEXT NOT NULL DEFAULT '',
+  证时 TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_云落册_证号
+  ON 云落册(证号) WHERE 证号 IS NOT NULL;
+CREATE TABLE IF NOT EXISTS 差分册 (
+  差分号 TEXT PRIMARY KEY,
+  环号 TEXT NOT NULL,
+  路号 TEXT NOT NULL,
+  起序 INTEGER,
+  止序 INTEGER,
+  材料 TEXT NOT NULL DEFAULT '',
+  差分哈希 TEXT NOT NULL,
+  态 TEXT NOT NULL DEFAULT '待合并',
+  合并号 TEXT NOT NULL DEFAULT '',
+  记时 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS 合并流水 (
+  合并号 TEXT PRIMARY KEY,
+  环号 TEXT NOT NULL,
+  差分A TEXT NOT NULL,
+  差分B TEXT NOT NULL,
+  落号 TEXT NOT NULL DEFAULT '',
+  幂等键 TEXT NOT NULL UNIQUE,
+  态 TEXT NOT NULL DEFAULT '进行中',
+  错码 TEXT NOT NULL DEFAULT '',
+  记时 TEXT NOT NULL,
+  成时 TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS 空桩 (
   名 TEXT PRIMARY KEY,
@@ -92,11 +132,36 @@ CREATE TABLE IF NOT EXISTS 空桩 (
 );
 """
     )
+    # 旧库平滑补列
+    _补列(c, "缓环仓", "假落指针", "TEXT NOT NULL DEFAULT ''")
+    _补列(c, "云落册", "落类", "TEXT NOT NULL DEFAULT '冲补'")
+    _补列(c, "云落册", "证号", "TEXT")
+    _补列(c, "云落册", "并哈希", "TEXT NOT NULL DEFAULT ''")
+    _补列(c, "云落册", "对拍态", "TEXT NOT NULL DEFAULT '无对拍'")
+    _补列(c, "云落册", "差分A", "TEXT NOT NULL DEFAULT ''")
+    _补列(c, "云落册", "差分B", "TEXT NOT NULL DEFAULT ''")
+    _补列(c, "云落册", "合并号", "TEXT NOT NULL DEFAULT ''")
+    _补列(c, "云落册", "证时", "TEXT NOT NULL DEFAULT ''")
+    c.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_云落册_证号 "
+        "ON 云落册(证号) WHERE 证号 IS NOT NULL"
+    )
 
 
 def 清场归零(c) -> dict:
     初始化(c)
-    for t in ("云落册", "补传轨", "溢弃账", "溢弃策", "水位钉", "入帧簿", "缓环仓", "边节点"):
+    for t in (
+        "合并流水",
+        "差分册",
+        "云落册",
+        "补传轨",
+        "溢弃账",
+        "溢弃策",
+        "水位钉",
+        "入帧簿",
+        "缓环仓",
+        "边节点",
+    ):
         c.execute(f"DELETE FROM {t}")
     ts = 现在()
     c.execute(
@@ -109,8 +174,9 @@ def 清场归零(c) -> dict:
     )
     环号 = "环-节甲"
     c.execute(
-        "INSERT INTO 缓环仓(环号,节点号,容量,已用,头序,尾序,建时) VALUES(?,?,?,?,?,?,?)",
-        (环号, "节甲", 默认容量, 0, 0, 0, ts),
+        "INSERT INTO 缓环仓(环号,节点号,容量,已用,头序,尾序,建时,假落指针) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (环号, "节甲", 默认容量, 0, 0, 0, ts, ""),
     )
     c.execute(
         "INSERT INTO 水位钉(环号,已确认序,悬空序,钉时) VALUES(?,?,?,?)",
@@ -138,6 +204,18 @@ def 情览(c) -> dict:
         "溢弃行": c.execute("SELECT COUNT(*) FROM 溢弃账").fetchone()[0],
         "补传窗": c.execute("SELECT COUNT(*) FROM 补传轨 WHERE 态='开'").fetchone()[0],
         "云落行": c.execute("SELECT COUNT(*) FROM 云落册").fetchone()[0],
+        "差分待并": c.execute(
+            "SELECT COUNT(*) FROM 差分册 WHERE 态='待合并'"
+        ).fetchone()[0],
+        "云哈证数": c.execute(
+            "SELECT COUNT(*) FROM 云落册 WHERE 落类='合并' AND 对拍态='已对拍'"
+        ).fetchone()[0],
+        "对拍红数": c.execute(
+            "SELECT COUNT(*) FROM 云落册 WHERE 落类='合并' AND ("
+            "对拍态 IN ('半写','撕','串证','错配') "
+            "OR 证号 IS NULL OR 云摘要='' OR 并哈希='')"
+        ).fetchone()[0],
+        "假落指针": (环["假落指针"] if 环 is not None and "假落指针" in 环.keys() else "") or "",
     }
 
 
@@ -361,13 +439,36 @@ def 缓核对(c, 环号: str = "环-节甲") -> dict:
         ).fetchone()[0]
         == 0
     )
-    ok = 位通 and 水通 and 云通 and not 半截脏
+    # 云哈哈希对拍：懒导入避免循环
+    from app.modules import 云落哈希对拍 as 云哈
+
+    对拍 = 云哈.对拍行(c, 环号=环号)
+    假落指针 = (
+        环["假落指针"] if "假落指针" in 环.keys() else ""
+    ) or ""
+    云落齐 = (not 假落指针) and all(r["徽"] == "绿" for r in 对拍)
+    ok = 位通 and 水通 and 云通 and not 半截脏 and 云落齐
     return {
         "核对位": "通过" if ok else "未过",
         "环占用对齐": 位通,
         "水位未越尾": 水通,
         "半截脏": 半截脏,
         "云落行": 云落,
+        "云哈对拍": 对拍,
+        "落号对照": [
+            {
+                "落号": r["落号"],
+                "证号": r["证号"],
+                "对拍证有无": r["证有无"],
+                "云摘要": r["云摘要"],
+                "对拍态": r["对拍态"],
+                "徽": r["徽"],
+                "在环对照": r["在环对照"],
+            }
+            for r in 对拍
+        ],
+        "假落指针": 假落指针 or None,
+        "云落齐": 云落齐,
         "情览": 情览(c),
     }
 
@@ -382,6 +483,8 @@ def 列表(c, 表: str) -> list[dict]:
         "溢弃账",
         "补传轨",
         "云落册",
+        "差分册",
+        "合并流水",
         "空桩",
     }
     if 表 not in 允许:
